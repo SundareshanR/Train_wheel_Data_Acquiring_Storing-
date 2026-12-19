@@ -1,37 +1,67 @@
-/*
-- AD7616 all-channel acquisition (A0..A7 / B0..B7) with four shared-DDR
-- buffers, RPMsg control, runtime reconfiguration, and dual-GPIO (P1/P2)
-- trigger + pulse logging.
-- Cortex-M33 / FRDM-i.MX93.
+/**
+ * @file    main_ad7616_shared_ddr_all_channel_v9_lpspi3_p31_32_33_clean.c
+ * @brief   FRDM-i.MX93 Cortex-M33 AD7616 Data Acquisition & Dual-Pulse Logger
  *
-- Based on main_ad7616_shared_ddr_all_channel_v6_runtime_cfg.c.
+ * ============================================================================
+ * SYSTEM ARCHITECTURE OVERVIEW
+ * ============================================================================
+ * This bare-metal Cortex-M33 firmware drives an Analog Devices AD7616 16-bit
+ * simultaneous-sampling ADC over LPSPI3 (with optional eDMA2 single-trigger
+ * burst transfers) and streams samples to the Linux Cortex-A55 receiver
+ * (`PY_receiver.py`) using:
+ *   1. Shared DDR Ring Buffers (4 x 200,000 records, 48 bytes/record)
+ *      - High-bandwidth ADC payload path with incremental IEEE 802.3 CRC-32
+ *        and explicit XCACHE clean/invalidate + ARM memory barriers.
+ *   2. RPMsg-Lite Control & Pulse Channel (`rpmsg-openamp-demo-channel`)
+ *      - Local M33 endpoint: 30, Linux endpoint: 31.
+ *      - Carries handshake (HELLO, CONFIG_SET/ACK, TIME_SYNC), session control
+ *        (SESSION_START/END, STOP/STOP_ACK), buffer handoff (BUFFER_READY/
+ *        BUFFER_RELEASE), and P1/P2 pulse edge timestamps (PULSE_DATA).
  *
-- Shared-DDR v9 (Elapsed Timing Prints + Selectable Pairs + P1/P2 Trigger):
--   - Prints acquisition start/end elapsed times and start/last pulse elapsed
--     times in each session summary.
--   - Supports selecting any 1..8 unique channel pairs from 0..7 (A0/B0..A7/B7)
--     at runtime via CONFIG_SET (channel_map: 4 bits per sequencer slot).
--   - After Linux HELLO + optional CONFIG_SET + TIME_SYNC, M33 enters ARMED
--     state instead of auto-starting capture.
--   - Monitors two pull-up GPIO inputs (no debounce):
--       P1 = GPIO_IO21 (GPIO2_IO21)
--       P2 = GPIO_IO20 (GPIO2_IO20)
--   - First falling edge on EITHER P1 or P2 starts a new capture session:
--       * Immediately enables continuous AD7616 acquisition (27.4 kS/s at 8 pairs).
--       * Sends MSG_SESSION_START (type 12) with session_id and trigger DWT.
--       * Records falling->rising pulse timestamps (DWT cycles) for P1 & P2
--         and streams them to Linux via MSG_PULSE_DATA (type 14).
--   - Every subsequent falling edge on either P1 or P2 resets the inactivity
--     timer (default 5000 ms, configurable via CONFIG_SET).
--   - When inactivity_timeout_ms elapses with no falling edge on either pin
--     (regardless of whether pins are HIGH or LOW):
--       * Stops AD7616 capture, closes any in-progress P1/P2 pulse with the
--         timeout timestamp, seals the active DDR buffer, flushes all pulses.
--       * Once Linux releases all DDR buffers, sends MSG_SESSION_END (type 13),
--         prints session stats, resets buffers, and returns to ARMED for the
--         next falling-edge session.
--   - Typing 's' / Ctrl+C on Linux sends MSG_STOP, which cleanly drains any
--     active session and replies with MSG_STOP_ACK.
+ * ============================================================================
+ * HARDWARE PINOUT (FRDM-i.MX93 40-Pin P11 Header — AD7616 Schematic Compatible)
+ * ============================================================================
+ *   Signal     | P11 Pin | i.MX93 Pad / GPIO        | Direction / Config
+ *   -----------+---------+--------------------------+-------------------------
+ *   SPI CS     | Pin 24  | GPIO_IO08 (LPSPI3_PCS0)  | Output (active-low)
+ *   SPI MISO   | Pin 21  | GPIO_IO09 (LPSPI3_SIN)   | Input  (pull-up)
+ *   SPI MOSI   | Pin 19  | GPIO_IO10 (LPSPI3_SOUT)  | Output
+ *   SPI SCLK   | Pin 23  | GPIO_IO11 (LPSPI3_SCK)   | Output (up to 12 MHz)
+ *   ADC BUSY   | Pin 31  | GPIO_IO06 (GPIO2_IO06)   | Input  (pull-down)
+ *   ADC RESET  | Pin 32  | GPIO_IO12 (GPIO2_IO12)   | Output (idle HIGH)*
+ *   ADC CONVST | Pin 33  | GPIO_IO13 (GPIO2_IO13)   | Output (idle LOW)*
+ *   P1 Trigger | Pin 40  | GPIO_IO21 (GPIO2_IO21)   | Input  (pull-up, falling)
+ *   P2 Trigger | Pin 38  | GPIO_IO20 (GPIO2_IO20)   | Input  (pull-up, falling)
+ *
+ *   * NOTE: GPIO_IO12 and GPIO_IO13 physically share the onboard Blue and Red
+ *     LED1 channels on FRDM-i.MX93. Disable Linux LED control ("status_led":
+ *     false in config.json) so Linux never touches those pads.
+ *
+ * ============================================================================
+ * SHARED DDR MEMORY MAP (M33 0xD0001000 == A55/DMA 0xC0001000)
+ * ============================================================================
+ *   0xD0001000 .. 0xD00010FF : 4 x 64-byte shared buffer descriptors (SDDR)
+ *   0xD0001800 .. 0xD000187F : eDMA2 TX zero-word source (LPSPI3 dummy clocks)
+ *   0xD0001880 .. 0xD00018FF : eDMA2 RX 32-byte scratch buffer (8 x 32-bit)
+ *   0xD0002000 .. onwards    : 4 x 9.6 MB ADC record buffers (200k x 48 B)
+ *
+ * ============================================================================
+ * SESSION STATE MACHINE
+ * ============================================================================
+ *   WAIT_SYNC --(HELLO + optional CONFIG_SET + TIME_SYNC)--> ARMED
+ *   ARMED     --(First falling edge on P1 or P2)-----------> CAPTURING
+ *   CAPTURING --(Inactivity timeout or MSG_STOP)-----------> DRAINING
+ *   DRAINING  --(All pulses & DDR buffers released)--------> ARMED (or STOPPED)
+ *
+ * ============================================================================
+ * FIELD DEBUGGING QUICK-REFERENCE (M33 UART CONSOLE)
+ * ============================================================================
+ *   - "BUSY did not rise after CONVST" : Check P11 Pin 33 (CONVST), Pin 31
+ *     (BUSY), Pin 32 (RESET), AD7616 5V/3.3V power, and GND continuity.
+ *   - "CONFIG_SET dropped (CRC mismatch)" : RPMsg payload corruption on config.
+ *   - "shared descriptor identity mismatch" : Linux/M33 DDR base mismatch.
+ *   - "eDMA burst timeout/error" : Check LPSPI3 clock/DMA mux or SPI wiring.
+ *   - HardFault dump : Prints stacked PC/LR and SCB CFSR/HFSR/BFAR/MMFAR.
  */
 
 #include <stdbool.h>
@@ -57,7 +87,7 @@
 #include "rpmsg_ns.h"
 
 /*******************************************************************************
-- Default Compile-Time Configuration (used when Linux sends no CONFIG_SET)
+ * SECTION 1: Compile-Time Defaults, Protocol IDs, Memory Map & Hardware Pins
  ******************************************************************************/
 
 #define LOGGER_ENABLE_DIAGNOSTIC_PRINTS       (1U)
@@ -78,6 +108,7 @@
 #endif
 #define LOGGER_ERROR_PRINTF(...) PRINTF(__VA_ARGS__)
 
+/* RPMsg-Lite channel & wire-protocol message types (must match PY_receiver.py) */
 #define LOGGER_LOCAL_EPT_ADDR                 (30U)
 #define LOGGER_MAGIC                          (0x474C4F47U)
 #define LOGGER_MSG_HELLO                      (3U)
@@ -93,6 +124,7 @@
 #define LOGGER_MSG_SESSION_END                (13U)
 #define LOGGER_MSG_PULSE_DATA                 (14U)
 
+/* Runtime configuration schema version & status codes returned in CONFIG_ACK */
 #define LOGGER_CFG_VERSION                    (2U)
 #define LOGGER_CFG_FLAG_QUIET_CAPTURE         (1U << 0U)
 #define ADC_DEFAULT_CHANNEL_MAP               (0x76543210U) /* slots 0..7 -> pairs 0..7 */
@@ -111,6 +143,7 @@
 #define LOGGER_CFG_STATUS_ERR_HARDWARE        (11U)
 #define LOGGER_CFG_STATUS_ERR_CHANNEL_MAP     (12U)
 
+/* Shared-DDR ring buffer sizing, physical addresses & descriptor state machine */
 #define LOGGER_DEFAULT_INACTIVITY_TIMEOUT_MS  (5000U)
 #define LOGGER_MIN_INACTIVITY_TIMEOUT_MS      (100U)
 #define LOGGER_MAX_INACTIVITY_TIMEOUT_MS      (60000U)
@@ -135,6 +168,7 @@
 #define LOGGER_INVALID_BUFFER                 (0xFFFFFFFFU)
 #define LOGGER_SYSTICK_HZ                     (1000U)
 
+/* AD7616 SPI bus, timing defaults & P11 GPIO2 pin assignments */
 #define ADC_SPI                               LPSPI3
 #define ADC_DEFAULT_SPI_BAUD_HZ               (12000000U)
 #define ADC_MIN_SPI_BAUD_HZ                   (1000000U)
@@ -177,13 +211,14 @@
 #define ADC_CMD_SEQ_BASE                      (0xC0U)
 #define ADC_SEQ_LAST_BIT                      (0x01U)
 
+/* eDMA2 (DMA4) peripheral base, M33->DMA DDR alias offset & channel numbers */
 #define LOGGER_DMA_BASE                       DMA4
 #define LOGGER_DDR_ALIAS_DELTA                (0x10000000UL)
 #define ADC_SPI_DMA_RX_CHANNEL                (2U)
 #define ADC_SPI_DMA_TX_CHANNEL                (3U)
 
 /*******************************************************************************
-- Data structures
+ * SECTION 2: Shared Wire-Protocol & Shared-DDR Data Structures
  ******************************************************************************/
 
 typedef enum
@@ -300,14 +335,16 @@ typedef char logger_shared_descriptor_must_be_64_bytes[
     (sizeof(logger_shared_descriptor_t) == LOGGER_DDR_DESCRIPTOR_SIZE) ? 1 : -1];
 
 /*******************************************************************************
-- Global state
+ * SECTION 3: Global State (Clocks, Config, Session, Pulses, DDR, RPMsg, DMA)
  ******************************************************************************/
 
+/* SysTick 1 ms timebase (updated in SysTick_Handler ISR) */
 static volatile uint32_t g_time_sequence = 0U;
 static volatile uint32_t g_milliseconds_low = 0U;
 static volatile uint32_t g_milliseconds_high = 0U;
 static uint32_t g_systick_reload = 0U;
 
+/* Active & pending runtime acquisition configuration (updated via CONFIG_SET) */
 static logger_runtime_config_t g_cfg = {
     .version               = LOGGER_CFG_VERSION,
     .channel_pairs         = ADC_DEFAULT_CHANNEL_PAIRS,
@@ -324,9 +361,13 @@ static logger_runtime_config_t g_cfg = {
 };
 static logger_runtime_config_t g_pending_cfg;
 static volatile uint32_t g_config_req_pending = 0U;
+static volatile uint32_t g_config_crc_err_pending = 0U;
+static volatile uint32_t g_config_crc_expected = 0U;
+static volatile uint32_t g_config_crc_received = 0U;
 static volatile uint32_t g_quiet_during_capture = LOGGER_DEFAULT_QUIET_DURING_CAPTURE;
 static uint32_t g_dma_controller_initialized = 0U;
 
+/* Triggered session state machine & timing markers */
 static volatile logger_state_t g_logger_state = LOGGER_STATE_WAIT_SYNC;
 static uint32_t g_session_id = 0U;
 static uint64_t g_session_start_cycles = 0ULL;
@@ -351,6 +392,7 @@ static uint32_t g_pulse_p2_count = 0U;
 static uint32_t g_pulse_dropped = 0U;
 static uint64_t g_pulse_last_flush_cycles = 0ULL;
 
+/* Rotating shared-DDR capture buffers & per-session acquisition diagnostics */
 static capture_buffer_t g_capture_buffers[LOGGER_CAPTURE_BUFFER_COUNT];
 static volatile uint32_t g_active_buffer = LOGGER_INVALID_BUFFER;
 static volatile uint32_t g_next_batch_id = 1U;
@@ -370,6 +412,7 @@ static uint32_t g_period_samples = 0U;
 static uint32_t g_seal_max_cycles = 0U;
 static uint32_t g_seal_count = 0U;
 
+/* RPMsg-Lite transport state & Linux handshake flags */
 static struct rpmsg_lite_instance g_rpmsg_context = {0};
 static struct rpmsg_lite_instance *g_rpmsg = NULL;
 static struct rpmsg_lite_ept_static_context g_endpoint_context = {0};
@@ -383,28 +426,35 @@ static uint32_t g_stop_finalized = 0U;
 static volatile uint32_t g_stop_ack_sent = 0U;
 static volatile uint32_t g_session_reset_pending = 0U;
 
+/* Buffer-release handoff flags & shared-DDR descriptor table pointer */
 static volatile uint32_t g_release_seen[LOGGER_CAPTURE_BUFFER_COUNT] = {0U};
 static volatile uint32_t g_release_sequence[LOGGER_CAPTURE_BUFFER_COUNT] = {0U};
 static volatile uint32_t g_scan_shared_descriptors = 0U;
 static volatile logger_shared_descriptor_t *g_shared_descriptors =
     (volatile logger_shared_descriptor_t *)(uintptr_t)LOGGER_DDR_BUFFER_BASE_ADDR;
 
+/* eDMA2 controller config & fault counters */
 static edma_config_t g_dma_controller_config;
 static volatile uint32_t g_adc_dma_mux_restores = 0U;
 static volatile uint32_t g_adc_dma_errors = 0U;
 
 /*******************************************************************************
-- Forward declarations
+ * SECTION 4: Forward Declarations
  ******************************************************************************/
 static uint64_t ADC_DWT_NowCycles(void);
 static void Pulse_Poll(void);
 
 /*******************************************************************************
-- CRC32 (reflected IEEE 802.3, table driven)
+ * SECTION 5: IEEE 802.3 CRC-32 Integrity Engine (Matches Python zlib.crc32)
  ******************************************************************************/
 
 static uint32_t g_crc32_table[256];
 
+/**
+ * @brief  Build the 256-entry reflected IEEE 802.3 CRC-32 lookup table.
+ * @note   Uses polynomial 0xEDB88320 (bit-reversed 0x04C11DB7) so results match
+ *         Python's `zlib.crc32()` bit-for-bit. Must be called once at boot.
+ */
 static void Logger_Crc32Init(void)
 {
     uint32_t i;
@@ -421,6 +471,12 @@ static void Logger_Crc32Init(void)
     }
 }
 
+/**
+ * @brief  Compute a complete IEEE 802.3 CRC-32 over a contiguous byte buffer.
+ * @param  data    Pointer to input bytes.
+ * @param  length  Number of bytes to hash.
+ * @return Finalized 32-bit CRC-32 value.
+ */
 static uint32_t Logger_Crc32(const uint8_t *data, uint32_t length)
 {
     uint32_t crc = 0xFFFFFFFFU;
@@ -432,6 +488,13 @@ static uint32_t Logger_Crc32(const uint8_t *data, uint32_t length)
     return ~crc;
 }
 
+/**
+ * @brief  Incrementally update a running CRC-32 state with new bytes.
+ * @param  crc     Running CRC state (initialized to 0xFFFFFFFFU).
+ * @param  data    Pointer to new sample bytes.
+ * @param  length  Byte count (48 bytes per adc_measurement_t record).
+ * @return Updated running CRC state (bitwise-invert `~crc` to finalize).
+ */
 static uint32_t Logger_Crc32Update(uint32_t crc, const uint8_t *data, uint32_t length)
 {
     uint32_t i;
@@ -443,9 +506,14 @@ static uint32_t Logger_Crc32Update(uint32_t crc, const uint8_t *data, uint32_t l
 }
 
 /*******************************************************************************
-- SysTick and monotonic microsecond clock
+ * SECTION 6: SysTick 1 ms Timebase & Lock-Free Microsecond Clock
  ******************************************************************************/
 
+/**
+ * @brief  1 kHz SysTick interrupt handler incrementing the 64-bit ms counter.
+ * @note   Uses an even/odd sequence lock (`g_time_sequence`) so Timestamp_GetUs()
+ *         can read the 64-bit millisecond counter lock-free without disabling IRQs.
+ */
 void SysTick_Handler(void)
 {
     g_time_sequence++;
@@ -459,6 +527,12 @@ void SysTick_Handler(void)
     g_time_sequence++;
 }
 
+/**
+ * @brief  Read monotonic microsecond uptime from SysTick (lock-free).
+ * @return Elapsed microseconds since boot.
+ * @note   Used only for TIME_SYNC_RESP diagnostics; ADC & pulse timestamps use
+ *         the higher-resolution 200 MHz DWT cycle counter.
+ */
 static uint64_t Timestamp_GetUs(void)
 {
     uint32_t sequence_before;
@@ -503,6 +577,9 @@ static uint64_t Timestamp_GetUs(void)
     return (milliseconds * 1000ULL) + sub_millisecond_us;
 }
 
+/**
+ * @brief  Configure ARM SysTick for a 1 ms tick at highest interrupt priority.
+ */
 static void Timestamp_Init(void)
 {
     uint32_t ticks_per_ms;
@@ -531,9 +608,13 @@ static void Timestamp_Init(void)
 }
 
 /*******************************************************************************
-- DDR rotating-buffer helpers
+ * SECTION 7: Shared-DDR Rotating Buffer & Cache Coherency Management
  ******************************************************************************/
 
+/**
+ * @brief  Find the first DDR capture buffer in BUFFER_FREE state.
+ * @return Buffer index (0..3), or LOGGER_INVALID_BUFFER if all 4 are busy.
+ */
 static uint32_t Capture_FindFreeBuffer(void)
 {
     uint32_t i;
@@ -544,11 +625,19 @@ static uint32_t Capture_FindFreeBuffer(void)
     return LOGGER_INVALID_BUFFER;
 }
 
+/**
+ * @brief  Return a pointer to the 64-byte shared DDR descriptor for a buffer.
+ * @param  buffer_index  Buffer slot (0..3).
+ */
 static volatile logger_shared_descriptor_t *Capture_GetDescriptor(uint32_t buffer_index)
 {
     return &g_shared_descriptors[buffer_index];
 }
 
+/**
+ * @brief  Flush M33 data cache lines for one 64-byte shared descriptor to DDR.
+ * @note   Required before Linux reads updated state/sequence/CRC fields.
+ */
 static void Capture_CleanDescriptor(uint32_t buffer_index)
 {
     uint32_t address = (uint32_t)(uintptr_t)Capture_GetDescriptor(buffer_index);
@@ -556,6 +645,10 @@ static void Capture_CleanDescriptor(uint32_t buffer_index)
     __DSB();
 }
 
+/**
+ * @brief  Invalidate M33 cache lines for one shared descriptor before reading.
+ * @note   Required so M33 observes Linux's write of LOGGER_SHARED_STATE_FREE.
+ */
 static void Capture_InvalidateDescriptor(uint32_t buffer_index)
 {
     uint32_t address = (uint32_t)(uintptr_t)Capture_GetDescriptor(buffer_index);
@@ -563,6 +656,11 @@ static void Capture_InvalidateDescriptor(uint32_t buffer_index)
     __DSB();
 }
 
+/**
+ * @brief  Align and clean a DDR payload range from M33 D-cache to physical RAM.
+ * @param  address  Start address in M33 DDR alias space (0xD000xxxx).
+ * @param  length   Byte length to flush.
+ */
 static void Capture_CleanPayloadRange(uint32_t address, uint32_t length)
 {
     uint32_t line_size = (uint32_t)XCACHE_LINESIZE_BYTE;
@@ -579,6 +677,10 @@ static void Capture_CleanPayloadRange(uint32_t address, uint32_t length)
     __DSB();
 }
 
+/**
+ * @brief  Reset counters, CRC state, and shared descriptor, then mark a buffer ACTIVE.
+ * @param  buffer_index  Free buffer slot (0..3) to start filling with ADC samples.
+ */
 static void Capture_ActivateBuffer(uint32_t buffer_index)
 {
     volatile logger_shared_descriptor_t *descriptor = Capture_GetDescriptor(buffer_index);
@@ -602,6 +704,10 @@ static void Capture_ActivateBuffer(uint32_t buffer_index)
     g_active_buffer = buffer_index;
 }
 
+/**
+ * @brief  Zero all per-session ADC, DMA, timing, and P1/P2 pulse counters.
+ * @note   Called at the start of every triggered capture session.
+ */
 static void Capture_ResetSessionStats(void)
 {
     g_adc_starvation_events = 0U;
@@ -628,6 +734,11 @@ static void Capture_ResetSessionStats(void)
     g_last_falling_edge_pin_id = 0U;
 }
 
+/**
+ * @brief  Initialize the entire shared-DDR control header and all 4 buffer slots.
+ * @note   Clears 0xD0001000..0xD0001FFF (descriptors + DMA scratch/zero area),
+ *         resets sequence numbering to 1, and activates buffer 0.
+ */
 static void Capture_InitBuffers(void)
 {
     uint32_t i;
@@ -680,7 +791,7 @@ static void Capture_InitBuffers(void)
 }
 
 /*******************************************************************************
-- AD7616 clocks, pins, SPI, GPIO pulse inputs, and timestamping
+ * SECTION 8: AD7616 Clocks, Pin-Mux, LPSPI3, DWT Timer & Register Setup
  ******************************************************************************/
 
 static uint32_t s_adc_spi_src_hz;
@@ -712,6 +823,10 @@ static uint32_t s_prev_words[ADC_MAX_CHANNEL_PAIRS];
 #define ADC_TS_DEMCR_TRCENA      CoreDebug_DEMCR_TRCENA_Msk
 #endif
 
+/**
+ * @brief  Convert input range in mV (2500 / 5000 / 10000) to AD7616 register byte.
+ * @note   Each 2-bit field sets one channel; 0x55=+/-2.5V, 0xAA=+/-5V, 0xFF=+/-10V.
+ */
 static uint8_t ADC_RangeMvToRegByte(uint32_t range_mv)
 {
     if (range_mv == 2500U)  { return ADC_RANGE_ALL_2P5V; }
@@ -719,6 +834,13 @@ static uint8_t ADC_RangeMvToRegByte(uint32_t range_mv)
     return ADC_RANGE_ALL_5V;
 }
 
+/**
+ * @brief  Validate an oversampling ratio (0,1,2,4,8,16,32,64,128) and map to AD7616 OS[2:0].
+ * @param  osr            Requested oversampling ratio (0 and 1 both mean disabled).
+ * @param  code_out       3-bit hardware code written into AD7616 CONFIG register.
+ * @param  canonical_out  Normalized OSR stored in active g_cfg.
+ * @return true if valid, false otherwise.
+ */
 static bool ADC_OversamplingToCode(uint32_t osr, uint8_t *code_out, uint32_t *canonical_out)
 {
     switch (osr)
@@ -736,6 +858,9 @@ static bool ADC_OversamplingToCode(uint32_t osr, uint8_t *code_out, uint32_t *ca
     }
 }
 
+/**
+ * @brief  Route 24 MHz oscillator to LPSPI3 root clock and ungate LPSPI3 & GPIO2.
+ */
 static void ADC_HardwareClocksInit(void)
 {
     const clock_root_config_t lpspi_root = {
@@ -749,6 +874,12 @@ static void ADC_HardwareClocksInit(void)
     s_adc_spi_src_hz = CLOCK_GetIpFreq(kCLOCK_Root_Lpspi3);
 }
 
+/**
+ * @brief  Configure IOMUXC pin muxing and pad electrical properties for all 9 M33 pins.
+ * @note   - LPSPI3: IO08(CS), IO09(MISO/PU), IO10(MOSI), IO11(SCK)
+ *         - AD7616: IO13(CONVST/Pin33), IO06(BUSY/Pin31/PD), IO12(RESET/Pin32)
+ *         - Triggers: IO21(P1/Pin40/PU), IO20(P2/Pin38/PU)
+ */
 static void ADC_HardwarePinsInit(void)
 {
     const uint32_t output_pad = IOMUXC_PAD_DSE(15U) | IOMUXC_PAD_FSEL1(2U);
@@ -780,6 +911,10 @@ static void ADC_HardwarePinsInit(void)
     IOMUXC_SetPinConfig(IOMUXC_PAD_GPIO_IO20__GPIO2_IO20, pullup_input_pad);
 }
 
+/**
+ * @brief  Claim AD7616 and P1/P2 pins on GPIO2 and set safe idle levels.
+ * @note   Clears PCNS bits for M33 ownership; sets CONVST=LOW, RESET=HIGH.
+ */
 static void ADC_GPIO_Init(void)
 {
     const rgpio_pin_config_t output_low = { kRGPIO_DigitalOutput, 0U };
@@ -798,6 +933,10 @@ static void ADC_GPIO_Init(void)
     RGPIO_PinInit(PULSE_GPIO, PULSE_PIN_P2, &input);
 }
 
+/**
+ * @brief  Initialize LPSPI3 in slow 1 MHz, 8-bit blocking mode for AD7616 register setup.
+ * @note   AD7616 uses SPI Mode 1 (CPOL=0, CPHA=1: sample on falling SCLK edge).
+ */
 static void ADC_SPI_Init(void)
 {
     lpspi_master_config_t config;
@@ -813,6 +952,11 @@ static void ADC_SPI_Init(void)
     LPSPI_MasterInit(ADC_SPI, &config, s_adc_spi_src_hz);
 }
 
+/**
+ * @brief  Reconfigure LPSPI3 for high-speed sampling (up to 12 MHz, 32*pairs bits/frame).
+ * @note   One continuous CS frame reads all active A/B channel pairs as 32-bit words
+ *         (upper 16 bits = Channel A, lower 16 bits = Channel B).
+ */
 static void ADC_SPI_InitForSampling(void)
 {
     lpspi_master_config_t config;
@@ -835,6 +979,9 @@ static void ADC_SPI_InitForSampling(void)
     if (s_spi_fifo_depth == 0U) { s_spi_fifo_depth = 4U; }
 }
 
+/**
+ * @brief  Execute a blocking LPSPI3 transfer with continuous PCS0 assertion (setup only).
+ */
 static status_t ADC_SPI_Transfer(uint8_t *tx, uint8_t *rx, size_t length)
 {
     lpspi_transfer_t transfer;
@@ -846,6 +993,9 @@ static status_t ADC_SPI_Transfer(uint8_t *tx, uint8_t *rx, size_t length)
     return LPSPI_MasterTransferBlocking(ADC_SPI, &transfer);
 }
 
+/**
+ * @brief  Write one 16-bit register command (padded to 4 bytes) to the AD7616.
+ */
 static bool ADC_WriteCommand(uint8_t command, uint8_t data)
 {
     uint8_t tx[4] = { command, data, 0U, 0U };
@@ -859,11 +1009,19 @@ static bool ADC_WriteCommand(uint8_t command, uint8_t data)
     return true;
 }
 
+/**
+ * @brief  Read the current logic level of the AD7616 BUSY pin (P11 Pin 31 / GPIO2_IO06).
+ */
 static inline uint32_t ADC_BUSY_Level(void)
 {
     return RGPIO_PinRead(ADC_GPIO, ADC_PIN_BUSY);
 }
 
+/**
+ * @brief  Return a monotonically increasing 64-bit DWT CPU cycle count.
+ * @note   Extends the 32-bit hardware DWT->CYCCNT (wraps every ~21.4 s at 200 MHz)
+ *         into 64 bits. Must be called at least once every ~20 s (handled in main loop).
+ */
 static uint64_t ADC_DWT_NowCycles(void)
 {
     uint32_t now = DWT->CYCCNT;
@@ -872,6 +1030,10 @@ static uint64_t ADC_DWT_NowCycles(void)
     return s_dwt_high | (uint64_t)now;
 }
 
+/**
+ * @brief  Enable ARM CoreDebug TRCENA and start the 32-bit DWT cycle counter.
+ * @return true if DWT->CYCCNT is available and running.
+ */
 static bool ADC_DWT_Init(void)
 {
     ADC_TS_DEMCR |= ADC_TS_DEMCR_TRCENA;
@@ -889,6 +1051,9 @@ static bool ADC_DWT_Init(void)
     return (s_dwt_ready != 0U);
 }
 
+/**
+ * @brief  Recompute cycle-based timeouts and pacing intervals from g_cfg and DWT clock.
+ */
 static void ADC_UpdateTimingParameters(void)
 {
     if (s_dwt_clock_hz == 0U) { return; }
@@ -915,6 +1080,9 @@ static void ADC_UpdateTimingParameters(void)
         ((g_cfg.flags & LOGGER_CFG_FLAG_QUIET_CAPTURE) != 0U) ? 1U : 0U;
 }
 
+/**
+ * @brief  Perform a full AD7616 hardware reset (RESET LOW 15 ms -> HIGH 15 ms).
+ */
 static void ADC_DelayReset(void)
 {
     RGPIO_PinWrite(ADC_GPIO, ADC_PIN_CONVST, 0U);
@@ -924,6 +1092,12 @@ static void ADC_DelayReset(void)
     SDK_DelayAtLeastUs(15000U, SystemCoreClock);
 }
 
+/**
+ * @brief  Execute one blocking CONVST pulse and wait for BUSY rising + falling edges.
+ * @param  start_cycles  Optional output: DWT cycle timestamp at CONVST rising edge.
+ * @param  end_cycles    Optional output: DWT cycle timestamp when BUSY falls.
+ * @return true on clean conversion, false if BUSY timed out (check wiring/power).
+ */
 static bool ADC_Convert(uint64_t *start_cycles, uint64_t *end_cycles)
 {
     uint32_t timeout;
@@ -969,6 +1143,11 @@ static bool ADC_Convert(uint64_t *start_cycles, uint64_t *end_cycles)
     return true;
 }
 
+/**
+ * @brief  Diagnostic helper printed when boot ADC_Setup() fails.
+ * @note   Toggles CONVST and counts BUSY-high samples to distinguish floating BUSY,
+ *         stuck-HIGH BUSY, missing CONVST, or held-LOW RESET.
+ */
 static void ADC_DiagnoseBusy(void)
 {
     uint32_t i;
@@ -999,6 +1178,9 @@ static void ADC_DiagnoseBusy(void)
                         (unsigned int)RGPIO_PinRead(ADC_GPIO, ADC_PIN_RESET));
 }
 
+/**
+ * @brief  Log the exact AD7616 setup step name and index if an init command fails.
+ */
 static bool ADC_SetupStep(bool ok, const char *step, uint32_t index)
 {
     if (!ok)
@@ -1009,6 +1191,12 @@ static bool ADC_SetupStep(bool ok, const char *step, uint32_t index)
     return ok;
 }
 
+/**
+ * @brief  Reset and program the AD7616 input ranges, channel sequencer stack, and OSR.
+ * @note   Programs only the selected pairs from g_cfg.channel_map and sets the
+ *         sequence-end bit (0x01) on the final stack slot.
+ * @return true if all SPI writes and verification conversions succeeded.
+ */
 static bool ADC_Setup(void)
 {
     static const uint8_t range_commands[4] = {
@@ -1053,14 +1241,20 @@ static bool ADC_Setup(void)
 }
 
 /*******************************************************************************
-- Dual-GPIO (P1 / P2) trigger and pulse edge recorder
+ * SECTION 9: Dual-GPIO (P1 / P2) Trigger & Pulse Edge Recorder
  ******************************************************************************/
 
+/**
+ * @brief  Return the number of completed P1/P2 pulse records queued in SRAM.
+ */
 static inline uint32_t Pulse_RingCount(void)
 {
     return (g_pulse_head - g_pulse_tail) & PULSE_RING_MASK;
 }
 
+/**
+ * @brief  Convert an elapsed DWT cycle delta into integer seconds and microseconds.
+ */
 static void Debug_CyclesToSecUs(uint64_t cycles, uint32_t *sec_out, uint32_t *us_out)
 {
     if (s_dwt_clock_hz == 0U)
@@ -1074,6 +1268,10 @@ static void Debug_CyclesToSecUs(uint64_t cycles, uint32_t *sec_out, uint32_t *us
                          (uint64_t)s_dwt_clock_hz);
 }
 
+/**
+ * @brief  Append a completed falling->rising pulse record to the SRAM ring buffer.
+ * @note   Increments g_pulse_dropped if the 512-entry ring is full.
+ */
 static void Pulse_PushRecord(uint32_t pin_id, uint64_t start_cycles, uint64_t end_cycles)
 {
     uint32_t next_head = (g_pulse_head + 1U) & PULSE_RING_MASK;
@@ -1095,6 +1293,10 @@ static void Pulse_PushRecord(uint32_t pin_id, uint64_t start_cycles, uint64_t en
     else if (pin_id == PULSE_ID_P2) { g_pulse_p2_count++; }
 }
 
+/**
+ * @brief  Snapshot current P1/P2 pin levels and clear in-progress pulse latches.
+ * @note   Called when entering ARMED so an already-LOW pin won't false-trigger.
+ */
 static void Pulse_ArmReset(void)
 {
     uint32_t pdir = PULSE_GPIO->PDIR;
@@ -1106,6 +1308,9 @@ static void Pulse_ArmReset(void)
     s_p2_start_cycles = 0ULL;
 }
 
+/**
+ * @brief  Force-close any P1/P2 pulse still held LOW when a session ends or times out.
+ */
 static void Pulse_CloseOpenPulses(uint64_t close_cycles)
 {
     if (s_p1_active != 0U)
@@ -1120,6 +1325,11 @@ static void Pulse_CloseOpenPulses(uint64_t close_cycles)
     }
 }
 
+/**
+ * @brief  Transition from ARMED -> CAPTURING on the first P1 or P2 falling edge.
+ * @param  trigger_cycles  DWT cycle count of the triggering falling edge.
+ * @param  trigger_pin_id  1 for P1 (GPIO_IO21) or 2 for P2 (GPIO_IO20).
+ */
 static void Logger_BeginTriggeredSession(uint64_t trigger_cycles, uint32_t trigger_pin_id)
 {
     g_session_id++;
@@ -1151,10 +1361,10 @@ static void Logger_BeginTriggeredSession(uint64_t trigger_cycles, uint32_t trigg
                         (unsigned int)trigger_pin_id);
 }
 
-/*
-- Fast non-blocking poll of P1 (GPIO_IO21) and P2 (GPIO_IO20).
-- Called from main() and inside SPI/BUSY wait loops so edges are timestamped
-- with sub-microsecond accuracy without IRQ conflicts with Linux.
+/**
+ * @brief  Non-blocking single-register poll of P1 (GPIO_IO21) and P2 (GPIO_IO20).
+ * @note   Reads GPIO2->PDIR once; returns immediately if neither pin changed.
+ *         Called from main() and inside SPI/BUSY wait loops for sub-us edge timing.
  */
 static void Pulse_Poll(void)
 {
@@ -1225,11 +1435,14 @@ static void Pulse_Poll(void)
 }
 
 /*******************************************************************************
-- Pipelined free-running / paced acquisition (both CPU FIFO and eDMA2 modes)
+ * SECTION 10: Pipelined AD7616 Conversion & CPU-FIFO SPI Read
  ******************************************************************************/
 
 static void ADC_SPI_DmaAttach(void);
 
+/**
+ * @brief  Software-reset LPSPI3, re-initialize sampling mode, and re-attach eDMA2 if active.
+ */
 static void ADC_SPI_Recover(void)
 {
     ADC_SPI->CR = LPSPI_CR_RST_MASK;
@@ -1242,6 +1455,12 @@ static void ADC_SPI_Recover(void)
     g_adc_spi_recoveries++;
 }
 
+/**
+ * @brief  Start the next AD7616 conversion (optional rate pacing + CONVST pulse).
+ * @note   IRQs are briefly masked only across the ~100 ns CONVST high pulse so
+ *         BUSY-rise detection and DWT timestamping are deterministic.
+ * @return true if conversion started (or pacing exited due to STOP/inactivity).
+ */
 static bool ADC_TriggerConversion(void)
 {
     uint32_t timeout;
@@ -1302,6 +1521,11 @@ static bool ADC_TriggerConversion(void)
     return true;
 }
 
+/**
+ * @brief  Poll AD7616 BUSY until it goes LOW, polling P1/P2 edges while waiting.
+ * @param  end_cycles  Output: DWT cycle timestamp at conversion completion.
+ * @return true when conversion completes, false on BUSY timeout.
+ */
 static bool ADC_WaitConversionDone(uint64_t *end_cycles)
 {
     uint32_t timeout;
@@ -1320,6 +1544,10 @@ static bool ADC_WaitConversionDone(uint64_t *end_cycles)
     return true;
 }
 
+/**
+ * @brief  Read one complete AD7616 frame via CPU polling of LPSPI3 TX/RX FIFOs.
+ * @note   Used only when capture_mode == 0 (CPU-FIFO mode).
+ */
 static bool ADC_SPI_ReadFrameWords(uint32_t *words)
 {
     uint32_t pairs = g_cfg.channel_pairs;
@@ -1391,12 +1619,15 @@ typedef char adc_edma_channel_layout_check[
                             ((uintptr_t)(ch) * ADC_EDMA2_CH_STRIDE)))
 
 /*******************************************************************************
-- eDMA2 (DMA4) single-trigger burst read (capture_mode == 1)
+ * SECTION 11: eDMA2 (DMA4) Single-Trigger LPSPI3 Burst Engine
  ******************************************************************************/
 
 static uint32_t ADC_SPI_StartDmaBurst(void);
 static bool ADC_SPI_FinishDmaBurst(uint32_t start, uint32_t *words);
 
+/**
+ * @brief  Initialize the i.MX93 eDMA2 (DMA4) controller once at startup.
+ */
 static void Logger_DMA_ControllerInit(void)
 {
     if (g_dma_controller_initialized != 0U) { return; }
@@ -1407,6 +1638,10 @@ static void Logger_DMA_ControllerInit(void)
     g_dma_controller_initialized = 1U;
 }
 
+/**
+ * @brief  Translate an M33 DDR alias address (0xDxxxxxxx) to physical DMA address (0xCxxxxxxx).
+ * @note   eDMA2 sits on the system bus and sees DDR at the A55 physical base 0xC0000000.
+ */
 static uint32_t Logger_DdrCpuToDmaAddress(uintptr_t address)
 {
     if ((address >= 0xD0000000UL) && (address < 0xE0000000UL))
@@ -1416,12 +1651,18 @@ static uint32_t Logger_DdrCpuToDmaAddress(uintptr_t address)
     return (uint32_t)address;
 }
 
+/**
+ * @brief  Set LPSPI3 RX watermark to (channel_pairs - 1) and enable TX/RX DMA requests.
+ */
 static void ADC_SPI_DmaAttach(void)
 {
     LPSPI_SetFifoWatermarks(ADC_SPI, 0U, g_cfg.channel_pairs - 1U);
     LPSPI_EnableDMA(ADC_SPI, (uint32_t)kLPSPI_TxDmaEnable | (uint32_t)kLPSPI_RxDmaEnable);
 }
 
+/**
+ * @brief  Disable eDMA2 RX/TX channels and turn off LPSPI3 DMA requests.
+ */
 static void ADC_SPI_DmaDetach(void)
 {
     ADC_EDMA_CH(ADC_SPI_DMA_RX_CHANNEL)->CH_CSR = 0U;
@@ -1429,6 +1670,10 @@ static void ADC_SPI_DmaDetach(void)
     LPSPI_DisableDMA(ADC_SPI, (uint32_t)kLPSPI_TxDmaEnable | (uint32_t)kLPSPI_RxDmaEnable);
 }
 
+/**
+ * @brief  Configure one eDMA2 channel TCD for a single-trigger N-byte minor loop.
+ * @note   CSR sets DREQ so hardware automatically clears ERQ after 1 major iteration.
+ */
 static void ADC_SPI_DMA_ProgramChannel(uint32_t channel, int32_t request,
                                        uint32_t src, uint16_t soff, uint32_t slast,
                                        uint32_t dst, uint16_t doff, uint32_t dlast)
@@ -1452,6 +1697,9 @@ static void ADC_SPI_DMA_ProgramChannel(uint32_t channel, int32_t request,
     ADC_EDMA_CH(channel)->CSR = DMA4_CSR_DREQ_MASK;
 }
 
+/**
+ * @brief  Program eDMA2 RX (ch 2: LPSPI3->DDR scratch) and TX (ch 3: DDR zeros->LPSPI3).
+ */
 static void ADC_SPI_DMA_ProgramChannels(void)
 {
     const uint32_t frame_bytes = 4U * g_cfg.channel_pairs;
@@ -1466,6 +1714,9 @@ static void ADC_SPI_DMA_ProgramChannels(void)
                                LPSPI_GetTxRegisterAddress(ADC_SPI), 0U, 0U);
 }
 
+/**
+ * @brief  Attach eDMA2 to LPSPI3 and run one warm-up dummy burst to clear startup glitches.
+ */
 static void ADC_SPI_DMA_Init(void)
 {
     ADC_SPI_DMA_ProgramChannels();
@@ -1498,6 +1749,9 @@ static void ADC_SPI_DMA_Init(void)
                        (unsigned int)(4U * g_cfg.channel_pairs));
 }
 
+/**
+ * @brief  Abort a faulted/timed-out eDMA2 burst, log diagnostics, and reload channels.
+ */
 static void ADC_SPI_DMA_Abort(const char *reason)
 {
     uint32_t rx_es = ADC_EDMA_CH(ADC_SPI_DMA_RX_CHANNEL)->CH_ES;
@@ -1515,6 +1769,10 @@ static void ADC_SPI_DMA_Abort(const char *reason)
                         (unsigned int)tx_es, (unsigned int)tx_left);
 }
 
+/**
+ * @brief  Trigger one asynchronous eDMA2 TX+RX burst to clock out the latest ADC frame.
+ * @return Starting DWT->CYCCNT value used by ADC_SPI_FinishDmaBurst() for timeout checks.
+ */
 static uint32_t ADC_SPI_StartDmaBurst(void)
 {
     if (((ADC_EDMA_CH(ADC_SPI_DMA_RX_CHANNEL)->CH_MUX & DMA4_CH_MUX_SRC_MASK) !=
@@ -1540,6 +1798,12 @@ static uint32_t ADC_SPI_StartDmaBurst(void)
     return DWT->CYCCNT;
 }
 
+/**
+ * @brief  Wait for the in-flight eDMA2 burst to finish, invalidate scratch cache, and copy words.
+ * @param  start  DWT->CYCCNT captured when the burst was started.
+ * @param  words  Output array receiving `g_cfg.channel_pairs` 32-bit A/B words.
+ * @return true on clean completion, false on DMA error or 500 us timeout.
+ */
 static bool ADC_SPI_FinishDmaBurst(uint32_t start, uint32_t *words)
 {
     uint32_t i;
@@ -1574,9 +1838,17 @@ static bool ADC_SPI_FinishDmaBurst(uint32_t start, uint32_t *words)
 }
 
 /*******************************************************************************
-- ADC capture and buffer sealing
+ * SECTION 12: ADC Sample Storage, Pipeline Execution & Buffer Sealing
  ******************************************************************************/
 
+/**
+ * @brief  Finalize a filled (or partial) DDR buffer and publish it to Linux.
+ * @note   Strict publish order for cache coherency:
+ *         1. Clean any remaining dirty payload cache lines to DDR + __DSB().
+ *         2. Finalize CRC-32 (`~crc_state`) and write descriptor metadata.
+ *         3. __DMB() -> set descriptor->state = READY -> __DSB() -> clean descriptor.
+ *         4. Immediately switch g_active_buffer to the next free DDR slot.
+ */
 static void ADC_SealBuffer(uint32_t buffer_index)
 {
     uint32_t free_buffer;
@@ -1645,6 +1917,11 @@ static void ADC_SealBuffer(uint32_t buffer_index)
                         (unsigned int)crc);
 }
 
+/**
+ * @brief  Write one 48-byte ADC record into shared DDR, update CRC-32, and batch-clean cache.
+ * @note   Cleans D-cache every 32 records (1,536 bytes) during capture so final
+ *         buffer sealing takes < 40 us instead of stalling for milliseconds.
+ */
 static void ADC_StoreSample(uint32_t active, const adc_measurement_t *sample)
 {
     uint32_t count = g_capture_buffers[active].count;
@@ -1699,6 +1976,11 @@ static void ADC_StoreSample(uint32_t active, const adc_measurement_t *sample)
     }
 }
 
+/**
+ * @brief  Unpack the previously DMA-fetched 32-bit words into int16 A/B pairs and store in DDR.
+ * @note   Called while the *current* SPI eDMA2 burst is transferring in parallel,
+ *         overlapping CPU CRC/DDR writes with SPI bus time (~27.4 kS/s throughput).
+ */
 static void ADC_FlushPrevSample(void)
 {
     uint32_t active;
@@ -1731,6 +2013,12 @@ static void ADC_FlushPrevSample(void)
     ADC_StoreSample(active, &sample);
 }
 
+/**
+ * @brief  Advance one step of the overlapped eDMA2 acquisition pipeline (capture_mode == 1).
+ * @note   Pipeline sequence per call:
+ *         Wait BUSY LOW -> Start eDMA2 burst for sample N -> Flush sample N-1 to DDR
+ *         -> Finish eDMA2 burst for sample N -> Trigger CONVST for sample N+1.
+ */
 static void ADC_CaptureOne_Dma(void)
 {
     uint32_t active;
@@ -1795,6 +2083,9 @@ static void ADC_CaptureOne_Dma(void)
     }
 }
 
+/**
+ * @brief  Advance one step of the CPU-FIFO acquisition pipeline (capture_mode == 0).
+ */
 static void ADC_CaptureOne_Cpu(void)
 {
     uint32_t active;
@@ -1853,6 +2144,9 @@ static void ADC_CaptureOne_Cpu(void)
     ADC_StoreSample(active, &sample);
 }
 
+/**
+ * @brief  Dispatch one ADC capture iteration to either eDMA2 or CPU-FIFO mode.
+ */
 static void ADC_CaptureOne(void)
 {
     if (g_adc_capture_enabled == 0U) { return; }
@@ -1866,6 +2160,9 @@ static void ADC_CaptureOne(void)
     }
 }
 
+/**
+ * @brief  Stop pending conversions and flush any last buffered DMA sample at session end.
+ */
 static void ADC_AbortPending(void)
 {
     s_conv_pending = 0U;
@@ -1881,9 +2178,14 @@ static void ADC_AbortPending(void)
 }
 
 /*******************************************************************************
-- Runtime configuration validation, application, and CONFIG_ACK
+ * SECTION 13: Runtime Configuration (CONFIG_SET/ACK) & Session Diagnostics
  ******************************************************************************/
 
+/**
+ * @brief  Validate all fields of an incoming CONFIG_SET payload before touching hardware.
+ * @param  cfg  Candidate configuration (oversampling and channel_map are canonicalized in place).
+ * @return LOGGER_CFG_STATUS_OK (0) or a specific LOGGER_CFG_STATUS_ERR_* code.
+ */
 static uint32_t Logger_ValidateConfig(logger_runtime_config_t *cfg)
 {
     uint8_t os_code = 0U;
@@ -1963,6 +2265,9 @@ static uint32_t Logger_ValidateConfig(logger_runtime_config_t *cfg)
     return LOGGER_CFG_STATUS_OK;
 }
 
+/**
+ * @brief  Print a one-line summary of the active M33 acquisition config to UART.
+ */
 static void Logger_PrintActiveConfig(const char *tag)
 {
     uint32_t i;
@@ -1984,6 +2289,10 @@ static void Logger_PrintActiveConfig(const char *tag)
                        (unsigned int)g_quiet_during_capture);
 }
 
+/**
+ * @brief  Re-initialize LPSPI3, AD7616 registers, timing parameters, and eDMA2 from g_cfg.
+ * @return true on success, false if AD7616 setup failed.
+ */
 static bool Logger_ApplyHardwareConfig(void)
 {
     if (g_dma_controller_initialized != 0U)
@@ -2014,6 +2323,9 @@ static bool Logger_ApplyHardwareConfig(void)
     return true;
 }
 
+/**
+ * @brief  Send CRC-protected CONFIG_ACK containing status_code and the active g_cfg.
+ */
 static void RPMsg_SendConfigAck(uint32_t status_code)
 {
     uint8_t packet[sizeof(logger_header_t) + sizeof(logger_runtime_config_t)] __attribute__((aligned(4)));
@@ -2035,11 +2347,26 @@ static void RPMsg_SendConfigAck(uint32_t status_code)
                           (char *)packet, (uint32_t)sizeof(packet), RL_BLOCK);
 }
 
+/**
+ * @brief  Handle deferred CONFIG_SET requests (and log any CONFIG_SET CRC errors) in main loop.
+ * @note   Restores the previous working configuration automatically if hardware setup fails.
+ */
 static void RPMsg_ProcessConfigRequest(void)
 {
     logger_runtime_config_t req;
     logger_runtime_config_t saved_cfg;
     uint32_t status;
+
+    if (g_config_crc_err_pending != 0U)
+    {
+        uint32_t expected = g_config_crc_expected;
+        uint32_t received = g_config_crc_received;
+        g_config_crc_err_pending = 0U;
+        __DMB();
+        LOGGER_ERROR_PRINTF("M33: CONFIG_SET dropped (CRC mismatch rx=0x%08X calc=0x%08X)\r\n",
+                            (unsigned int)received,
+                            (unsigned int)expected);
+    }
 
     if (g_config_req_pending == 0U) { return; }
     req = g_pending_cfg;
@@ -2081,6 +2408,9 @@ static void RPMsg_ProcessConfigRequest(void)
 }
 
 #if LOGGER_ENABLE_DIAGNOSTIC_PRINTS
+/**
+ * @brief  Print complete per-session stats (rate, min/avg/max period, elapsed times, errors).
+ */
 static void Debug_PrintSessionSummary(void)
 {
     LOGGER_DIAG_PRINTF("[SESSION %u] Samples=%u | Buffers=%u (longest seal=%u us) | P1 pulses=%u | P2 pulses=%u | Pulse drops=%u\r\n",
@@ -2153,9 +2483,15 @@ static void Debug_PrintSessionSummary(void)
 #endif
 
 /*******************************************************************************
-- RPMsg receive callback
+ * SECTION 14: RPMsg-Lite Receive Callback (ISR Context) & Transport Init
  ******************************************************************************/
 
+/**
+ * @brief  RPMsg-Lite receive callback invoked in interrupt context on Linux messages.
+ * @note   Keep this ISR lightweight: validate magic/length/CRC and latch volatile flags
+ *         for processing in main(). Never call PRINTF() or blocking APIs here.
+ * @return RL_RELEASE to return the RPMsg RX buffer to the virtqueue immediately.
+ */
 static int32_t Logger_MessageCallback(
     void *payload,
     uint32_t payload_len,
@@ -2197,6 +2533,13 @@ static int32_t Logger_MessageCallback(
                    sizeof(logger_runtime_config_t));
             __DMB();
             g_config_req_pending = 1U;
+        }
+        else
+        {
+            g_config_crc_expected = computed_crc;
+            g_config_crc_received = received_crc;
+            __DMB();
+            g_config_crc_err_pending = 1U;
         }
         return RL_RELEASE;
     }
@@ -2267,10 +2610,13 @@ static int32_t Logger_MessageCallback(
     return RL_RELEASE;
 }
 
-/*******************************************************************************
-- RPMsg initialization
- ******************************************************************************/
+/* -----------------------------------------------------------------------------
+ * RPMsg-Lite Link & Endpoint Initialization
+ * -------------------------------------------------------------------------- */
 
+/**
+ * @brief  Initialize RPMsg-Lite remote side, wait for Linux link up, and announce endpoint 30.
+ */
 static void RPMsg_Init(void)
 {
     int32_t status;
@@ -2310,9 +2656,14 @@ static void RPMsg_Init(void)
 }
 
 /*******************************************************************************
-- Shared-DDR ownership and RPMsg notifications (Session, Pulse, DDR)
+ * SECTION 15: Shared-DDR Ownership Handoff & Outbound RPMsg Notifications
  ******************************************************************************/
 
+/**
+ * @brief  Reclaim shared-DDR buffers that Linux has finished reading and marked STATE_FREE.
+ * @note   Invalidates the descriptor cache line first, verifies sequence identity,
+ *         and re-activates the buffer immediately if capture was starved.
+ */
 static void RPMsg_ProcessBufferReleases(void)
 {
     uint32_t i;
@@ -2386,6 +2737,10 @@ static void RPMsg_ProcessBufferReleases(void)
     }
 }
 
+/**
+ * @brief  Send CRC-protected MSG_SESSION_START with session_id and trigger DWT cycle count.
+ * @note   Must succeed before any PULSE_DATA or BUFFER_READY packets for the session are sent.
+ */
 static void RPMsg_SendSessionStartIfPending(void)
 {
     uint8_t packet[sizeof(logger_header_t) + sizeof(uint64_t)] __attribute__((aligned(4)));
@@ -2416,6 +2771,10 @@ static void RPMsg_SendSessionStartIfPending(void)
     }
 }
 
+/**
+ * @brief  Batch queued P1/P2 pulse records (up to 16/packet) into CRC-protected MSG_PULSE_DATA.
+ * @param  force_flush  true during DRAINING to flush partial batches immediately.
+ */
 static void RPMsg_SendPulseDataPackets(bool force_flush)
 {
     uint8_t packet[sizeof(logger_header_t) + (PULSE_MAX_RECORDS_PER_PACKET * sizeof(pulse_record_t))]
@@ -2479,6 +2838,9 @@ static void RPMsg_SendPulseDataPackets(bool force_flush)
     }
 }
 
+/**
+ * @brief  Send MSG_SESSION_END once all DDR buffers and pulse records for the session drain.
+ */
 static bool RPMsg_SendSessionEnd(void)
 {
     logger_header_t header;
@@ -2497,48 +2859,78 @@ static bool RPMsg_SendSessionEnd(void)
     return (status == RL_SUCCESS);
 }
 
+/**
+ * @brief  Notify Linux of sealed DDR buffers in strictly ascending batch_id order.
+ * @note   Always picks the unnotified READY buffer with the lowest sequence number
+ *         (wrap-safe signed diff) and breaks immediately on RPMsg TX busy so Linux
+ *         never sees an out-of-order sequence number across buffer wrap-around.
+ */
 static void RPMsg_SendBufferReadyNotifications(void)
 {
-    uint32_t i;
     if ((g_session_start_notify_pending != 0U) || (g_linux_ready == 0U) ||
         (g_time_sync_ready == 0U) || (g_rpmsg == NULL) || (g_endpoint == NULL))
     {
         return;
     }
 
-    for (i = 0U; i < LOGGER_CAPTURE_BUFFER_COUNT; i++)
+    for (;;)
     {
+        uint32_t i;
+        uint32_t next_buf = LOGGER_INVALID_BUFFER;
+        uint32_t lowest_seq = 0U;
         logger_header_t header;
         int32_t status;
-        if ((g_capture_buffers[i].state != (uint32_t)BUFFER_READY) ||
-            (g_capture_buffers[i].ready_notified != 0U))
+
+        for (i = 0U; i < LOGGER_CAPTURE_BUFFER_COUNT; i++)
         {
-            continue;
+            if ((g_capture_buffers[i].state != (uint32_t)BUFFER_READY) ||
+                (g_capture_buffers[i].ready_notified != 0U))
+            {
+                continue;
+            }
+            if ((next_buf == LOGGER_INVALID_BUFFER) ||
+                ((int32_t)(g_capture_buffers[i].batch_id - lowest_seq) < 0))
+            {
+                next_buf = i;
+                lowest_seq = g_capture_buffers[i].batch_id;
+            }
         }
+
+        if (next_buf == LOGGER_INVALID_BUFFER)
+        {
+            break;
+        }
+
         memset(&header, 0, sizeof(header));
         header.magic = LOGGER_MAGIC;
         header.type = LOGGER_MSG_BUFFER_READY;
-        header.batch_id = g_capture_buffers[i].batch_id;
-        header.chunk_index = i;
+        header.batch_id = g_capture_buffers[next_buf].batch_id;
+        header.chunk_index = next_buf;
         header.total_chunks = LOGGER_CAPTURE_BUFFER_COUNT;
-        header.record_count = g_capture_buffers[i].count;
+        header.record_count = g_capture_buffers[next_buf].count;
         status = rpmsg_lite_send(g_rpmsg, g_endpoint, g_linux_address,
                                  (char *)&header, sizeof(header), RL_DONT_BLOCK);
-        if (status == RL_SUCCESS)
+        if (status != RL_SUCCESS)
         {
-            g_capture_buffers[i].ready_notified = 1U;
-            LOGGER_EVENT_PRINTF("M33: BUFFER_READY sent seq=%u buf=%u records=%u\r\n",
-                                (unsigned int)header.batch_id,
-                                (unsigned int)i,
-                                (unsigned int)header.record_count);
+            /* Stop immediately so higher-sequence buffers are never sent ahead of this one. */
+            break;
         }
+
+        g_capture_buffers[next_buf].ready_notified = 1U;
+        LOGGER_EVENT_PRINTF("M33: BUFFER_READY sent seq=%u buf=%u records=%u\r\n",
+                            (unsigned int)header.batch_id,
+                            (unsigned int)next_buf,
+                            (unsigned int)header.record_count);
     }
 }
 
-/*******************************************************************************
-- Linux clock-sync response
- ******************************************************************************/
+/* -----------------------------------------------------------------------------
+ * Linux-to-M33 Clock Synchronization Response (TIME_SYNC_RESP)
+ * -------------------------------------------------------------------------- */
 
+/**
+ * @brief  Reply to TIME_SYNC_REQ with M33 SysTick us, DWT cycles, and DWT Hz, then ARM.
+ */
 static void RPMsg_SendTimeSyncResponse(void)
 {
     uint8_t packet[sizeof(logger_header_t) + 20U] __attribute__((aligned(4)));
@@ -2577,10 +2969,13 @@ static void RPMsg_SendTimeSyncResponse(void)
     }
 }
 
-/*******************************************************************************
-- Session sealing, drain, and graceful STOP
- ******************************************************************************/
+/* -----------------------------------------------------------------------------
+ * Session Drain, Buffer Sealing & Graceful STOP Handshake
+ * -------------------------------------------------------------------------- */
 
+/**
+ * @brief  Seal any partial samples in the active DDR buffer and free any empty spare buffer.
+ */
 static void Capture_SealActiveBufferForDrain(void)
 {
     uint32_t active = g_active_buffer;
@@ -2624,6 +3019,10 @@ static void Capture_SealActiveBufferForDrain(void)
     __DMB();
 }
 
+/**
+ * @brief  Check whether all session notifications, pulse records, and DDR buffers are drained.
+ * @return 1U when completely drained and safe to send SESSION_END / STOP_ACK, else 0U.
+ */
 static uint32_t Capture_AllPendingDataDrained(void)
 {
     uint32_t i;
@@ -2641,6 +3040,9 @@ static uint32_t Capture_AllPendingDataDrained(void)
     return 1U;
 }
 
+/**
+ * @brief  Stop ADC capture, close open pulses, flush pending DMA sample, and enter DRAINING.
+ */
 static void Logger_BeginSessionDrain(const char *reason)
 {
     uint64_t end_now = ADC_DWT_NowCycles();
@@ -2662,6 +3064,9 @@ static void Logger_BeginSessionDrain(const char *reason)
                        (unsigned int)end_sec, (unsigned int)end_us);
 }
 
+/**
+ * @brief  Send MSG_STOP_ACK after MSG_STOP has drained all buffers and enter STOPPED state.
+ */
 static void RPMsg_SendStopAck(void)
 {
     logger_header_t header;
@@ -2684,10 +3089,13 @@ static void RPMsg_SendStopAck(void)
 }
 
 /*******************************************************************************
-- Fault report
+ * SECTION 16: HardFault Diagnostic Handler & Main Execution Loop
  ******************************************************************************/
 
 void Logger_FaultReport(uint32_t *frame, uint32_t exc_return) __attribute__((used));
+/**
+ * @brief  Print stacked CPU registers and Cortex-M33 fault status registers on HardFault.
+ */
 void Logger_FaultReport(uint32_t *frame, uint32_t exc_return)
 {
     PRINTF("\r\n*** HARDFAULT pc=0x%08X lr=0x%08X exc_return=0x%08X\r\n",
@@ -2703,6 +3111,9 @@ void Logger_FaultReport(uint32_t *frame, uint32_t exc_return)
 }
 
 void HardFault_Handler(void) __attribute__((naked));
+/**
+ * @brief  Naked HardFault vector that extracts active stack pointer (MSP/PSP) and calls report.
+ */
 void HardFault_Handler(void)
 {
     __asm volatile(
@@ -2714,10 +3125,21 @@ void HardFault_Handler(void)
         "b Logger_FaultReport \n");
 }
 
-/*******************************************************************************
-- Main
- ******************************************************************************/
+/* -----------------------------------------------------------------------------
+ * Main Entry Point & Super-Loop
+ * -------------------------------------------------------------------------- */
 
+/**
+ * @brief  M33 firmware entry point: initialize board, AD7616, eDMA2, RPMsg, then run loop.
+ * @note   Super-loop services in order:
+ *         1. 64-bit DWT rollover tracking & HELLO session resets
+ *         2. Graceful STOP handling
+ *         3. RPMsg buffer releases, CONFIG_SET, and TIME_SYNC responses
+ *         4. P1/P2 trigger edge polling & inactivity timeout check
+ *         5. One pipelined AD7616 conversion step (eDMA2 or CPU-FIFO)
+ *         6. Outbound RPMsg packets (SESSION_START -> PULSE_DATA -> BUFFER_READY)
+ *         7. Session drain completion (SESSION_END -> return to ARMED or STOPPED)
+ */
 int main(void)
 {
     BOARD_InitBootPins();
@@ -2874,4 +3296,3 @@ int main(void)
         }
     }
 }
-
